@@ -22,7 +22,7 @@ decisions (ordering, idempotency, outage durability) come before code.
 - [x] **Step 7 — Conflict, duplicate, out-of-order rules** (§7–§8).
       Field-level merge; the phone/city worked example must pass on paper.
 - [x] **Step 8 — Loop prevention** (§9). Trace our own echo end to end.
-- [ ] **Step 9 — 6-hour outage + arithmetic** (§10). Show the division;
+- [x] **Step 9 — 6-hour outage + arithmetic** (§10). Show the division;
       state what is on disk and the drain plan in both directions.
 - [ ] **Step 10 — Three watched numbers** (§11) + scope cuts (§12).
 - [ ] **Step 11 (optional) — Code demo.** TypeScript/Node 20, fake

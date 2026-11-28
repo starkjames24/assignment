@@ -710,18 +710,135 @@ internal copy of the same person.
 
 ## 10. The 6-hour Salesforce outage: what is on disk, how I drain it, and the minutes of arithmetic
 
-_To be filled (Step 9). Must show the division, using the peak edit rate
-assumed in Section 1 and a sending rate under the 100 req/s cap (the cap
-counts retries). Must cover both directions:
-(a) portal→SF pending work during the outage; (b) SF→portal webhooks that
-may never arrive, and how (or whether) we recover them after._
+Scenario: Salesforce's API is unreachable **from us** for 6 hours.
+Salesforce itself may keep working (its webhooks "may never arrive", so
+they are being attempted into the void), and our own process may restart
+inside the window. The 30-second promise is suspended for the window
+(§2); what must hold is **no accepted edit is lost, and catch-up is
+bounded and computable**.
 
-Formula shape:
+### 10.1 What is on disk during the outage
+
+Everything safety-critical is already a committed Postgres row — this
+is the payoff of §2.4 and §4:
+
+| On disk | Written by | State during the outage |
+|---|---|---|
+| `customers` / `contacts` current values + per-field timestamps | Portal saves (and any webhooks that got through before the cut) | Fully up to date for portal-side work; portal users keep working normally |
+| `field_history` | Portal saves | Every portal edit already audited; nothing waits on Salesforce to be remembered |
+| `outbox` (`pending` rows, coalesced per record, §6.1) | Portal saves | **The backlog, as rows.** A portal/API/worker/machine restart changes nothing: `in_flight` rows whose 60s lease expires simply become claimable again |
+| `processed_events` | Webhook applier | Unchanged (no webhooks arriving); dedup state intact for recovery overlaps |
+| `sync_checkpoints` | Recovery job | Still at the pre-outage watermark — the starting point for §10.3 |
+
+Disk cost is a non-issue: even the un-coalesced worst case below is
+≈4,32,000 small outbox rows, on the order of a few hundred MB of JSONB
+and indexes against a 5M-record database.
+
+### 10.2 (a) Portal → Salesforce: the backlog and the drain
+
+**How big can it get (worst case).** Take the peak rate from A1 and —
+conservatively — suppose *every* edit in the window is a portal edit to
+a *different* record, so coalescing (§6.1) and repeat edits save us
+nothing:
 
 ```
-backlog_edits      = peak_edits_per_sec × 6 × 3600
-drain_minutes      = backlog_edits / safe_send_rate / 60
+outage seconds      = 6 × 3600                    = 21,600 s
+backlog (edits)     = peak rate × outage seconds
+                    = 20 edits/s × 21,600 s       = 4,32,000 edits
+backlog (API calls) = 4,32,000          (one call per record, worst case)
 ```
+
+**How fast it can drain (headline number).** We send under our own
+80 calls/s token bucket (§6.3), never the contractual 100, and that
+bucket meters retries too:
+
+```
+drain seconds = 4,32,000 calls ÷ 80 calls/s  = 5,400 s
+drain minutes = 5,400 ÷ 60                   = 90 minutes
+```
+
+Any coalescing, and any share of the 20/s that was Salesforce-side
+rather than portal-side, only shortens this. **90 minutes is the ceiling
+under A1.**
+
+**The honest correction — traffic does not stop while we drain.** Once
+Salesforce is back, new portal edits keep arriving and compete for the
+same 80 tokens. Sending is oldest-first (§6.4), so the backlog is worked
+off with whatever capacity new work leaves:
+
+```
+if peak traffic (20/s) continues:  net drain = 80 − 20 = 60 calls/s
+                                   4,32,000 ÷ 60 = 7,200 s = 120 minutes
+if quiet traffic (2/s, A1):        net drain = 80 − 2  = 78 calls/s
+                                   4,32,000 ÷ 78 ≈ 5,538 s ≈ 92 minutes
+if drain traffic itself retries 5%: headline 90 min × 1.05 ≈ 95 minutes
+```
+
+So the number I would quote the client is: **portal→Salesforce catch-up
+completes within roughly 1½–2 hours of Salesforce returning**, worst
+case, with no edit lost — versus the 30-second target that resumes for
+new edits once the queue is empty. (A sensitivity worth stating aloud:
+if A1 is wrong and the true peak is 100 edits/s, multiply everything by
+five — ≈7½ hours at the same 80 calls/s — which is why A1 is the first
+question in §1.)
+
+**Drain discipline:** oldest `created_at` first, strictly in sequence
+per record, parked records skipped rather than blocking the line, and
+the §6.2 send-time re-validation runs throughout — by drain time, some
+captured values will have been superseded (by live webhooks, or by
+§10.3) and are simply never sent.
+
+### 10.3 (b) Salesforce → portal: the webhooks that never arrived
+
+Portal-bound edits made in Salesforce during the window may be **gone
+as events** — nothing on our disk can contain what never reached us.
+Recovery therefore cannot be replay; it must be *re-asked*, under
+assumption A3 (Salesforce can return records changed since a
+timestamp):
+
+1. **Hold the outbound drain briefly.** The moment Salesforce responds
+   again, the worker does *not* immediately blast the backlog out: our
+   local state does not yet know Salesforce's outage-window edits, and
+   §6.2's re-validation can only drop fields it knows were superseded.
+   Recovery goes first; the drain in §10.2 then starts from truthful
+   local state instead of overwriting edits we had not heard of. (Live
+   webhooks resume independently the whole time.)
+2. **Pull since the watermark.** From `sync_checkpoints` (minus a
+   15-minute safety overlap — re-applying is harmless under §8, missing
+   an edit is not), page through records changed during the window,
+   per object type. The page queries draw tokens from the same bucket,
+   and are trivial beside the backlog (≈4,32,000 records ÷ 2,000/page ≈
+   216 calls even in the all-Salesforce worst case).
+3. **Feed each recovered change through the ordinary inbound applier**
+   (§5/§7/§8 — same per-field comparisons, same history, marked as
+   recovery-sourced). Only after a whole page commits does the
+   checkpoint advance past it, so a crash mid-recovery re-reads that
+   page and the duplicate/stale rules absorb the overlap.
+4. **Then release the drain** (§10.2), with recovery continuing in the
+   background for anything after the first watermark.
+
+**Stated limit, not hidden:** a changed-since query returns records as
+they now stand, not necessarily each outage-window edit. If Salesforce
+cannot replay the window's *events* (only current record states), then
+for a field edited three times in Salesforce during the outage we can
+restore the latest value and attribute it to the record's last modifier,
+but the two intermediate edits' who/when exist only in Salesforce's own
+audit facilities, if anywhere. Whether Salesforce retains a queryable
+change/audit feed for the window is therefore the sharpest form of
+question A3 — if it does, step 3 consumes those events one-for-one and
+history is fully preserved; if it does not, current values still
+converge, and this residual history gap is the client's to accept or to
+close on the Salesforce side.
+
+### 10.4 Our own restart, mid-outage
+
+Restarting any process in the window is a non-event by construction:
+webhook work was either committed (and acked) or rolled back (and will
+be redelivered or recovered); outbound work is `pending` rows whose
+leases expire; the recovery checkpoint sits at the last committed page.
+The demo in §11/Step 11 (if built) exercises exactly this: kill the
+worker with a fake Salesforce down, restart it, and the same pending
+call is still there to be sent when the fake returns.
 
 ## 11. Three numbers I would watch, and the value at which I would call someone
 
@@ -755,6 +872,7 @@ messages and the 10-minute walkthrough. -->
 | 2026-11-28 | Conflict rule is field-level last-writer-wins: webhook `occurredAt` / portal `clock_timestamp()` (taken after the row lock) vs the per-field `*_updated_at`; equal timestamps keep the incumbent (§7) | Record-level LWW; wall-clock arrival order; client-supplied portal time | Record-level LWW fails the brief's phone/city example; arrival order is exactly what out-of-order delivery corrupts; `clock_timestamp()` preserves lock order whereas Postgres `now()` is transaction-start time |
 | 2026-11-28 | Duplicate (by `eventId`) writes nothing; stale-but-genuine events write `stale_not_applied` history (§8) | Treat duplicates and stale events as one case; drop stale events silently | A duplicate applied "again" fabricates a second edit in history, while a dropped stale edit is precisely the lost change the brief forbids |
 | 2026-11-28 | Loop defence is two-layered: structurally, inbound never writes outbox; on top, echoes are recognised per field (matching recent sent value + integration `changedBy` within 15 min) and given no history/timestamp update (§9) | Ask Salesforce to add a marker field for our updates; rely on echo detection alone | Salesforce "stays as it is", so a custom marker cannot be assumed; detection alone would leave loop safety resting on a heuristic, when a structural rule can *guarantee* termination |
+| 2026-11-28 | On Salesforce's return, recovery (§10.3) runs *before* the outbound drain is released; quoted catch-up is 90 min gross, ~120 min while peak traffic continues (§10.2) | Drain the backlog immediately on reconnection; quote only backlog ÷ rate | Sending before we have re-learned Salesforce's outage-window edits would let §6 re-validation pass values that were superseded while we were blind; and a drain figure that ignores continuing arrivals would not survive the walkthrough's arithmetic questions |
 
 ## Appendix B — Open questions for the client / Salesforce admin
 
