@@ -19,7 +19,7 @@ decisions (ordering, idempotency, outage durability) come before code.
 - [x] **Step 5 — Inbound path** (§5). Webhook → DB, ack timing, validation.
 - [x] **Step 6 — Outbound path** (§6). Portal edit → outbox → worker →
       Salesforce API under a self-imposed rate under 100 req/s.
-- [ ] **Step 7 — Conflict, duplicate, out-of-order rules** (§7–§8).
+- [x] **Step 7 — Conflict, duplicate, out-of-order rules** (§7–§8).
       Field-level merge; the phone/city worked example must pass on paper.
 - [ ] **Step 8 — Loop prevention** (§9). Trace our own echo end to end.
 - [ ] **Step 9 — 6-hour outage + arithmetic** (§10). Show the division;

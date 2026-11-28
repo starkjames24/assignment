@@ -513,16 +513,126 @@ Sample portal edit (from brief):
 
 ## 7. The rule when both sides change the same record
 
-_To be filled (Step 7). Must state, naming the field used to decide which
-edit is current: on a webhook, and on a portal save. Must cover:
-different fields both survive; same field gets ONE current value plus a
-kept history. Include the phone/city worked example from the brief._
+### 7.1 The rule, stated once
+
+**Field-level last-writer-wins.** Every field of a record carries its own
+state in Postgres: the current value and that field's `*_updated_at`
+(§4.1). A candidate change to a field is compared **only against that
+field's timestamp, never against the record's other fields**:
+
+| Candidate arrives as | The deciding timestamp (the field I compare) | Actor I record |
+|---|---|---|
+| Salesforce webhook | The webhook's **`occurredAt`** | `changedBy` |
+| Portal save | **Postgres server time at the moment of the save** — precisely, `clock_timestamp()` taken *after* the record row lock is held, so it orders saves in the order they actually serialise. (Postgres `now()` is the transaction's *start* time and could invert two saves where one waited on the lock; this refines A5.) | Authenticated portal user |
+
+For a candidate with effective time `t` against a stored field time `T`:
+
+- `t > T` → candidate **wins**: value and `*_updated_at` are replaced,
+  history row appended with outcome `applied`.
+- `t < T` → candidate **loses**: current value untouched, history row
+  appended with outcome `stale_not_applied`.
+- `t = T` → the incumbent stays. Same value is a no-op; a different value
+  at the identical instant is history-recorded as `stale_not_applied`.
+  Without a per-record sequence number from Salesforce (A6, genuinely
+  open) no ordering *within* one instant can be justified, so the rule
+  prefers not moving over flip-flopping.
+
+Therefore the current value of a field is always justifiable in one
+sentence: **it is the value of the genuine edit with the greatest
+effective timestamp ever accepted for that field**, and every other edit
+— winner or loser — is provable from `field_history`. Two invariants the
+implementation must hold: a field's `*_updated_at` never moves backwards,
+and every timestamp comparison for one record happens while holding that
+record's row lock, so concurrent deciders cannot interleave.
+
+### 7.2 Different fields: both survive (the brief's example)
+
+| Time | What happens | `phone` (value, time) | `city` (value, time) |
+|---|---|---|---|
+| T0 | Contact synced; phone `+91-90000`, city `Lucknow` | (+91-90000, T0) | (Lucknow, T0) |
+| T1 | Finance (portal) saves `city = Varanasi` | unchanged | (**Varanasi**, T1) → also enqueued to Salesforce (§6) |
+| T2 | Sales (Salesforce) saves `phone = +919876543210` | (**+919876543210**, T2) via `evt_1001` | unchanged — the webhook does not mention city |
+
+Final record: **new phone and `Varanasi`**. The two edits never competed,
+because each was compared only against its own field's clock. A naïve
+record-level "newest edit overwrites the whole record" would have lost
+one of them — that is the failure this rule exists to prevent.
+
+### 7.3 Same field at the same time: one winner, full history
+
+Sales sets phone to `P-sales` at 11:30:04 in Salesforce; finance sets
+phone to `P-finance` at 11:30:06 (portal server time). Whichever arrives
+at our database second finds the other's timestamp already stored:
+finance's later timestamp wins in both arrival orders; the sales edit is
+retained in history as the value that was current (or stale, depending
+on arrival) and then superseded. Salesforce converges to the same
+winner: if the sales value won locally first, our subsequent outbound
+call for `P-finance` overwrites it; if the webhook arrived after the
+portal save, it is stale here and we send nothing — Salesforce already
+holds `P-finance` from our call. **Arrival order changes the path, not
+the outcome.**
+
+Same-side races collapse into the same rule: two portal saves are
+serialised by the row lock (the second's `clock_timestamp()` is taken
+after the lock, so it is genuinely later and wins — the first stays in
+history, per A4); two Salesforce edits are ordered by Salesforce before
+we ever see them, and out-of-order *delivery* is handled in §8.
+
+### 7.4 Honest limit
+
+Comparing Salesforce's `occurredAt` with a Postgres clock is a
+cross-system comparison, so it is only as good as the two clocks being
+NTP-synchronised (A5/A6). If Salesforce's clock ran minutes ahead, a
+portal edit could lose to a "future" Salesforce timestamp. The clean fix
+would be a Salesforce per-record version number as arbiter — an API the
+brief does not offer — so it is logged as an open question rather than
+silently assumed away.
 
 ## 8. The rule for a duplicate webhook, and for an older webhook that arrives after a newer one
 
-_To be filled (Step 7, with Section 7). Two separate rules. For the older
-event: does history still record it? (Brief: dropping history = losing a
-change.)_
+These are **two different rules for two different problems** — an event
+can be a duplicate, stale, both (a duplicate of a stale event), or
+neither, and the cases must not be merged.
+
+### 8.1 Rule for a duplicate webhook (same `eventId` delivered again)
+
+Duplicate is defined by **identity, not content**: the `eventId` is
+already a primary key in `processed_events` (§4.3). The redelivery is
+therefore stopped at §5 step 4, inside the transaction, before any
+apply: **no current value changes, no new history row, `200` returned.**
+Applying "the same values again" instead would be wrong even though it
+looks harmless — it would mint false history claiming the edit happened
+twice. Edge case: if a redelivery carries the same `eventId` but
+*different* content, the first verified delivery stays authoritative,
+the mismatch is logged and counted (§11) — never applied. A duplicate is
+the one inbound case that writes nothing at all.
+
+### 8.2 Rule for an older webhook arriving after a newer one
+
+Staleness is decided **per field by §7, not per event**: an event is
+never rejected wholesale for being "old". A late `phone` value loses to
+the stored `phone_updated_at`, while a field in the same payload whose
+own timestamp is still ahead of its stored one still applies. The losing
+fields are written to history with outcome `stale_not_applied` — the
+brief counts dropping that history as losing a change, so the record of
+"this edit happened, and here is why it is not current" is kept forever.
+
+Worked sequence — phone edits `P1` (T1), `P2` (T2), `P3` (T3) delivered
+in the order P3, P1, P2:
+
+| Arrival | Comparison (phone) | Current after | History grows by |
+|---|---|---|---|
+| P3 @ T3 | T3 > T0 → wins | **P3** | P3 `applied` |
+| P1 @ T1 | T1 < T3 → loses | P3 | P1 `stale_not_applied` |
+| P2 @ T2 | T2 < T3 → loses | P3 | P2 `stale_not_applied` |
+
+Final value is `P3` — the same as if delivery had been in order —
+arrival order is erased. When history is *displayed*, rows are ordered
+by `effective_at` (the edit's own time), not `received_at`, so the audit
+trail reads P1 → P2 → P3 even though P3 arrived first. §4.3's 90-day
+dedup retention borrows this rule: an ancient duplicate whose
+`processed_events` row has been archived is caught a second time here,
+because its `occurredAt` can no longer beat the field's timestamp.
 
 ## 9. The rule that stops a loop
 
@@ -574,6 +684,8 @@ messages and the 10-minute walkthrough. -->
 | 2026-11-28 | Webhook handler verifies the signature before storing anything, claims the `eventId` inside the apply transaction, and never writes to the outbox (§5) | Store-then-verify; ack-then-apply async; inbound also enqueues outbound "just in case" | A forged event must not burn a real `eventId`; commit-then-ack is the only crash-safe order; inbound writing outbound is precisely the loop §9 exists to stop |
 | 2026-11-28 | Self-imposed cap of 80 req/s via a token bucket that every attempt (retries and recovery included) must draw from; worker re-validates field values at send time and drops fields Salesforce has since won (§6.2–§6.3) | Run at the full 100 req/s; send the payload exactly as captured at save time | The contractual cap counts retries, so headroom is safety, not waste; a captured payload can be stale by send time and would overwrite Salesforce's newer edit |
 | 2026-11-28 | Unsent portal edits to one record coalesce into a single pending outbox row; an ambiguous create-timeout is parked for recovery instead of retried (§6.1, §6.4) | One API call per portal save; retry creates like updates | Coalescing cuts the outage backlog (§10) and matches "Salesforce needs the latest value, not every keystroke"; create retries are the one non-idempotent case, so they take the safe path |
+| 2026-11-28 | Conflict rule is field-level last-writer-wins: webhook `occurredAt` / portal `clock_timestamp()` (taken after the row lock) vs the per-field `*_updated_at`; equal timestamps keep the incumbent (§7) | Record-level LWW; wall-clock arrival order; client-supplied portal time | Record-level LWW fails the brief's phone/city example; arrival order is exactly what out-of-order delivery corrupts; `clock_timestamp()` preserves lock order whereas Postgres `now()` is transaction-start time |
+| 2026-11-28 | Duplicate (by `eventId`) writes nothing; stale-but-genuine events write `stale_not_applied` history (§8) | Treat duplicates and stale events as one case; drop stale events silently | A duplicate applied "again" fabricates a second edit in history, while a dropped stale edit is precisely the lost change the brief forbids |
 
 ## Appendix B — Open questions for the client / Salesforce admin
 
