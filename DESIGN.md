@@ -56,8 +56,38 @@ can close them.
 
 ### 2.2 Diagram
 
-_To be drawn (Step 3): sales/portal users, Salesforce, portal webhook
-endpoint, portal sync worker, Postgres, arrows (A) webhook and (B) record API._
+```
+ Sales user                Finance / customer-success user
+     |                                  |
+     | uses                             | uses
+     v                                  v
+ Salesforce CRM                  Tequity Portal (OUR side)
+ (their app, their DB)           +-----------------------------+
+     |                           |  Portal app (save handler)  |
+     |                           |  Webhook endpoint           |
+     |                           |  Sync worker                |
+     |                           |          |                  |
+     |                           |          v                  |
+     |                           |       Postgres (our DB)     |
+     |                           +-----------------------------+
+     |                                        ^
+     |  (A) Salesforce calls us               |
+     |      HTTPS webhook                     |
+     +----------------------------------------+
+          names the record, describes the change
+                                              |
+     |  (B) We call Salesforce                |
+     |      HTTPS record API (create/update)  |
+     +<---------------------------------------+
+          sent by the sync worker, rate-capped
+```
+
+Reading the diagram: the only network boundary is the public-internet
+HTTPS edge between Salesforce and our side. Everything inside the portal
+box is ours and reaches Salesforce only through arrow (B); Salesforce
+reaches us only through arrow (A). Neither user crosses to the other
+system. Postgres is never exposed across the network boundary — Salesforce
+cannot read or write it directly, and we cannot read Salesforce's database.
 
 ### 2.3 Who calls whom
 
@@ -66,32 +96,183 @@ endpoint, portal sync worker, Postgres, arrows (A) webhook and (B) record API._
 - A sales user never talks to the portal; a portal user never talks to Salesforce.
 - The Salesforce rate limit (100 req/s) applies only to (B), including retries.
 
-### 2.4 Service shape
+### 2.4 Service shape: ONE service, TWO processes
 
-> DECISION NEEDED: one service, or two (webhook endpoint + sync worker)?
-> State the choice, and exactly what crosses the boundary between them.
+**Choice: one service (one codebase, one Postgres database), run as two
+processes** — an *API process* (portal save handler + webhook endpoint)
+and a *worker process* (outbound sync + later, reconciliation). They are
+deployed and restarted independently but are one logical service.
+
+Why not one single process: the two halves have opposite failure needs.
+The webhook endpoint must accept, durably store, and acknowledge quickly
+even while Salesforce is unreachable; the worker is exactly the part that
+must slow down, retry, and sit idle during an outage. Coupling their
+lifetimes would let a stuck outbound retry stall inbound webhooks.
+
+Why not two services (microservices): inbound apply, portal save, and
+outbound enqueue all need the **same atomic Postgres transaction**
+(current value + history + pending work, §4). Splitting them would invent
+a distributed-transaction problem that one database already solves, for
+no scale benefit at 20 edits/sec (A1).
+
+**What crosses the boundary between the two processes: Postgres rows,
+nothing else.** No direct RPC, no shared memory, no in-process call.
+
+| Boundary crossing | Written by | Read by | Carries |
+|---|---|---|---|
+| Outbox rows (§4) | API process (inside the portal-save transaction) | Worker | Record id, object type, fields to send, actor, portal edit time, attempt count, state |
+| Current-value + history rows (§4) | API process (webhook applier, portal save) | Worker (to build API calls, recognise echoes), Portal UI reads | Current field values, per-field timestamps, who/when history |
+| Processed-event rows (§4) | API process (webhook applier) | API process (later webhooks) | `eventId`s already applied — duplicate detection (§8) |
+
+Because the boundary is the database, killing and restarting either
+process loses nothing: un-acknowledged webhook work was never committed,
+and undelivered outbound work is still a row on disk (§10).
 
 ### 2.5 Interface on each side
 
 | Interface | Direction | Input | Output / acknowledgement | Failure modes |
 |---|---|---|---|---|
-| Webhook endpoint | SF → Portal | Sample webhook (Section 5) | _To decide: status codes, when to ack_ | Duplicate, out-of-order, bad payload |
-| Salesforce record API | Portal → SF | Create/update record call | Accept / reject / unreachable | 429 slow-down, 5xx, timeout, 6h outage |
-| Portal save (internal) | Portal UI → our backend | Sample portal edit | _To decide_ | Concurrent portal edits |
+| Webhook endpoint `POST /webhooks/salesforce` | SF → Portal | JSON webhook (§5 sample), signature header (A7) | `200` **only after** the apply transaction commits (§5) — a duplicate or stale-order event also gets `200`, because the work is done/recorded, not an error. `401` bad signature, `400` malformed, `503` if we could not commit (so Salesforce may redeliver; §8 makes redelivery safe). | Duplicate, out-of-order, bad payload, replay |
+| Salesforce record API (create/update) | Portal → SF | Object type, Salesforce `recordId` (or create payload), only the changed fields, current values from Postgres | Accepted (record id on create) / rejected with error class (A9: retryable vs permanent) / unreachable. Every attempt, including retries, counts against the 100 req/s cap; we self-limit well under it (§6, §10). | 429 slow-down, 5xx, timeout, 6h outage |
+| Portal save (internal) | Portal UI → our backend | Portal edit (§6 sample); `editedBy` must match the session (A5) | Saved-locally response as soon as the Postgres transaction commits — **not** blocked on Salesforce. The response/UI can show "sync pending" until the worker confirms; during an outage the edit is still accepted and queued (§10). | Concurrent portal edits (A4), validation |
+| Reconciliation query (assumed, A3) | Portal → SF | "Records changed since T", paginated, per object type | Pages of changed records/fields to feed through the *same* inbound applier as webhooks (§10b) | API missing entirely (A3 other-way), huge catch-up pages |
+
+No other interface exists: Salesforce has no path to our database, the
+portal UI has no path to Salesforce, and the worker exposes no inbound
+network interface at all.
 
 ## 3. The subproblems, in the order I would build them
 
-> Rule from the brief: name the subproblems FIRST. Add a component only
-> when a subproblem needs it. Order should show which part is risky, and why
-> that part comes before the rest.
-_To be filled (Step 3)._
+The subproblems, named first, in build order. A component is introduced
+only in the row whose subproblem needs it — nothing is added "for later".
+
+| # | Subproblem | Why in this position (risk it retires) | Component it justifies |
+|---|---|---|---|
+| S1 | **Record identity** — both sides create, so a record can be born in either system; every later rule keys off "which record is this?" | If identity is wrong, merging two different people is unrecoverable. Everything else assumes it. | Id-mapping rows in Postgres (A8). Nothing else. |
+| S2 | **Inbound correctness** — a webhook may be duplicated, out of order, or forged; applying one wrongly corrupts our copy, and §6 would then propagate that corruption *back* to Salesforce. | Highest risk, least under our control (Salesforce's delivery behaviour). Must be provable before any outbound code exists. | Webhook endpoint + inbound applier + processed-event rows (§4, §5, §8). |
+| S3 | **Field-level merge** — different fields edited on opposite sides must both survive; same field needs one winner + kept history. | This is the client's stated example (phone vs city). It depends on the per-field ordering state S2 already writes. | Per-field timestamps + history rows (§4, §7). No new process. |
+| S4 | **Durable outbound delivery** — a portal edit must reach Salesforce despite crashes, restarts, 429s and a 6-hour outage, under 100 req/s. | Losing an edit silently is the other unrecoverable failure. Needs S3's merge result: we send only current winning values. | Outbox rows + sync worker + rate limiter (§4, §6, §10). |
+| S5 | **Loop suppression** — our own outbound update comes back as a webhook; it must not enqueue another outbound update, forever. | A loop burns the rate cap and starves real edits — but it can only be designed once both S2 (recognise the echo) and S4 (decide not to enqueue) exist. | Echo-recognition state kept in Postgres (§9) — deliberately *not* a new service. |
+| S6 | **Recovery of missed inbound changes** — webhooks Salesforce failed to deliver during the outage may never arrive. | Real, but only matters after both normal paths work; also blocked on open question A3, so it is scheduled after the paths it reuses. | Reconciliation job in the worker, feeding the *same* applier as S2 (§10b). |
+| S7 | **Operability** — someone must notice a growing backlog or a stalled drain before users do. | Last to build, but its counters are emitted by S2/S4 from the start, so nothing needs retrofitting. | Three watched numbers + thresholds (§11). No dashboard this weekend. |
+
+**Explicitly not built, because no subproblem above needs it:** no message
+broker (Kafka/Redis) — at 20 edits/sec (A1) the Postgres outbox table *is*
+the queue, and it keeps portal-save + enqueue atomic, which a broker
+would break; no cache — every read in the sync path must see committed
+state; no second region and no separate microservices (§2.4).
 
 ## 4. The data I store
 
-_To be filled (Step 4): current-value tables (customers, contacts),
-field history, processed-event store, outbound pending work (outbox),
-per-field ordering state, and Salesforce↔portal id mapping for creates.
-For each: key fields, indexes (5M records), and why it must survive a restart._
+Six stores, all in the **one Postgres database** (§2.4) — no other store
+exists. Guiding rule: anything needed to decide, deliver, or prove a sync
+decision is a row on disk; nothing sync-critical lives in process memory.
+
+### 4.1 Current values — `customers` and `contacts` (wide tables)
+
+One row per record. Each record carries **our** internal id and, once
+known, the Salesforce id — this row *is* the id mapping (S1): no separate
+mapping table is needed because the relationship is strictly 1-to-1.
+
+| Column group | `customers` | `contacts` |
+|---|---|---|
+| Identity | `id` UUID PK (ours), `salesforce_id` TEXT UNIQUE, nullable until a portal-born create is confirmed (A8) | same |
+| Business fields | `name`, `status`, `owner` | `full_name`, `phone`, `email`, `city`, `owner`, `customer_id` UUID FK → `customers.id` |
+| Per-field ordering state | `name_updated_at`, `status_updated_at`, `owner_updated_at` (`timestamptz`) | `full_name_updated_at`, `phone_updated_at`, `email_updated_at`, `city_updated_at`, `owner_updated_at`, `customer_updated_at` |
+| Bookkeeping | `created_at`, `updated_at`, `version` BIGINT (incremented on every committed change; also the worker's "did it move while I was sending?" check, §6) | same |
+
+Why wide tables and not a generic key-value ("EAV") field table: the
+brief fixes the field set ("about these fields, and no others"), so the
+portal's reads stay simple SQL, and the **per-field `*_updated_at`
+columns are the ordering state §7 compares against** — stored in the same
+row, so a single `SELECT … FOR UPDATE` on the record serialises every
+decision about that record (webhook vs webhook, webhook vs portal save).
+
+### 4.2 Field history — `field_history` (append-only)
+
+One row per **field per edit that we accepted as genuine** — the audit
+trail behind "who changed the phone, who changed the city". Rows are
+never updated and never deleted by the sync code.
+
+| Column | Meaning |
+|---|---|
+| `id` BIGSERIAL PK | Stable reference for a single field change |
+| `object_type`, `record_id` (our UUID) | Which record |
+| `field_name` | e.g. `phone`, `city` |
+| `old_value`, `new_value` TEXT | Values rendered as text (fields in scope are all text-like) |
+| `changed_by`, `source` (`salesforce` \| `portal`) | Who, and on which side (A10) |
+| `effective_at` | When the edit happened *at its source*: webhook `occurredAt`, or portal DB time (A5). This — not arrival time — is what §7 orders by. |
+| `received_at` | When we committed it (debugging, lag measurement §11) |
+| `event_ref` | Salesforce `eventId` for inbound, portal edit-group UUID for outbound edits |
+| `outcome` | `applied` (became current) or `stale_not_applied` (arrived too late to be current, §8 — recorded, not dropped) |
+
+A portal save that changes 3 fields writes 3 rows sharing one
+`event_ref`, so a multi-field edit stays visible as one act.
+
+### 4.3 Seen webhooks — `processed_events`
+
+| Column | Meaning |
+|---|---|
+| `event_id` TEXT **PK** (from the webhook) | The duplicate guard: the primary key *is* the rule (§8) |
+| `object_type`, `salesforce_id`, `occurred_at` | What the event claimed |
+| `payload` JSONB, `processed_at`, `outcome` | Raw event for dispute/replay; how it ended |
+
+Written in the **same transaction** as the apply (current values +
+history, §5), so "we said 200" and "we recorded the event" can never
+disagree. Retention: rows may be archived after 90 days — after that, a
+redelivered ancient duplicate is still harmless because §8's per-field
+ordering check rejects it a second time. Defence in depth, not a single
+point of failure.
+
+### 4.4 Pending outbound work — `outbox`
+
+One row per **record awaiting delivery to Salesforce** (details §6, §10).
+
+| Column | Meaning |
+|---|---|
+| `id` UUID PK, `record_id`, `object_type`, `salesforce_id` (null → this is a create) | What to send; create vs update |
+| `fields_to_send` JSONB | Latest winning field values for this record, coalesced (§6) |
+| `edit_refs` | Portal edit-group ids included — so every history row can be traced to a delivery |
+| `status` | `pending` → `in_flight` → `sent`, or `parked` (permanent rejection, A9) |
+| `attempts`, `next_attempt_at`, `last_error_class`, `last_error` | Retry state that survives restarts |
+| `created_at`, `sent_at`, `worker_lease_until` | Age alarms (§11); lease so two workers never send the same row |
+
+Sent rows are **kept, not deleted** (archived later): §9 recognises our
+own echo by matching an incoming webhook against what we recently sent,
+so the sent outbox rows double as the echo log — no extra table.
+
+### 4.5 Reconciliation watermark — `sync_checkpoints`
+
+Tiny table, one row per object type: `last_recovered_until` — how far the
+"what changed since T?" recovery (§10b, A3) has safely reached. Updated
+only after a whole page of recovered changes has committed, so a crash
+mid-recovery simply re-reads that page (safe: §8 rules make re-applying
+idempotent).
+
+### 4.6 What is deliberately NOT stored
+
+- **No record of a duplicate delivery** beyond the first `processed_events`
+  row — a redelivery changes nothing, so it writes nothing (§8).
+- **No copy of Salesforce's database** and no cached values in Redis/app
+  memory: Postgres current values are the only portal-side truth.
+- **No delete/tombstone state** — deletes are out of scope (A12).
+
+### 4.7 Scale notes (5M records)
+
+- Webhook hot path is one PK/unique lookup (`processed_events.event_id`,
+  `contacts.salesforce_id` / `customers.salesforce_id`) plus one row
+  lock — all indexed B-trees, unaffected by total table size.
+- `field_history` is the only fast-growing store. At an assumed ~5 field
+  changes/sec averaged over a day that is roughly **1,72,800–4,32,000 rows/day**;
+  its working indexes are `(record_id, field_name, effective_at DESC)` for
+  "history of this field" and `(event_ref)` for "show me this edit".
+  Range-partitioning it by month is a production follow-up, not needed
+  to prove the design this weekend.
+- `outbox` stays small by construction (one live row per record with
+  unsent changes, §6); a partial index on `status IN ('pending','in_flight')`
+  keeps the worker's poll cheap regardless of how many sent rows are retained.
+- History is retained per the brief ("stays on record"); archiving old
+  history to cheaper storage is allowed, deleting it is not.
 
 Fields in scope (no others):
 
@@ -191,7 +372,11 @@ messages and the 10-minute walkthrough. -->
 
 | Date | Decision | Alternatives rejected | Why |
 |---|---|---|---|
-| _yyyy-mm-dd_ | _…_ | _…_ | _…_ |
+| 2026-11-28 | One service, two processes (API + worker); only Postgres rows cross between them (§2.4) | Single process; two microservices | Opposite failure needs (ack-fast vs retry-slow) but one atomic DB transaction — splitting services invents distributed transactions |
+| 2026-11-28 | Postgres outbox table is the outbound queue; no broker (§3, S4) | Kafka/Redis queue | At 20 edits/sec a broker adds operations and breaks save+enqueue atomicity without buying scale we need |
+| 2026-11-28 | Webhook returns `200` only after the apply transaction commits; duplicates/stale events also `200`, uncommitted work `503` (§2.5) | Ack first, apply async | Ack-before-commit loses the edit if we crash in between, and Salesforce will not redeliver an acked event |
+| 2026-11-28 | Wide `customers`/`contacts` tables with a `*_updated_at` column per field; Salesforce id is a unique column on the record row, not a separate mapping table (§4.1) | Generic EAV field table; separate id-mapping table | Field set is fixed by the brief, so wide tables keep portal reads simple and put ordering state inside the row we lock; a 1-to-1 id needs no mapping table |
+| 2026-11-28 | History is append-only with an explicit `stale_not_applied` outcome; sent outbox rows are retained as the echo log (§4.2, §4.4) | Overwrite history outcome when superseded; separate echo table | Immutability makes "history stays on record" auditable, and the retained sent rows are exactly what §9 needs — one store, two uses |
 
 ## Appendix B — Open questions for the client / Salesforce admin
 

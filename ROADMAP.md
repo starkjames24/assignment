@@ -11,10 +11,10 @@ decisions (ordering, idempotency, outage durability) come before code.
       Every silent point in the brief gets an assumption + a one-line
       "what changes if the other way". Peak edit rate is decided HERE —
       the outage arithmetic in §10 depends on it.
-- [ ] **Step 3 — Diagram, boundary, subproblem order** (§2–§3).
+- [x] **Step 3 — Diagram, boundary, subproblem order** (§2–§3).
       One service or two; what crosses the boundary; subproblems named
       in build order, component only where a subproblem needs it.
-- [ ] **Step 4 — Data model** (§4). Current values, field history,
+- [x] **Step 4 — Data model** (§4). Current values, field history,
       processed events, outbox, per-field timestamps, id mapping.
 - [ ] **Step 5 — Inbound path** (§5). Webhook → DB, ack timing, validation.
 - [ ] **Step 6 — Outbound path** (§6). Portal edit → outbox → worker →
