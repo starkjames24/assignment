@@ -399,10 +399,106 @@ Sample webhook (from brief):
 
 ## 6. The outbound path: from a portal edit to a Salesforce API call
 
-_To be filled (Step 6): portal save → decide time/actor (brief's portal
-sample has NO time field) → update current value + history + pending
-outbound work atomically → worker drains under a self-chosen rate under
-100 req/s → retries/backoff → what "keep the work" means on 429/5xx._
+One sentence: **a portal edit is finished when Postgres commits it — not
+when Salesforce answers.** Salesforce delivery becomes a separate,
+durable, rate-capped job that can be retried for hours without the user
+waiting and without the edit ever living only in memory.
+
+### 6.1 The save (API process)
+
+1. **Authenticate and attribute:** the actor is the logged-in portal
+   session; the payload's `editedBy` must match it (A5). The browser
+   supplies **no time and none is trusted** — the edit's effective time
+   is the Postgres `now()` taken inside the transaction, and every field
+   in this one save shares that timestamp and one edit-group id
+   (`event_ref`, §4.2).
+2. **Validate:** object type, field names within §4's list, value types,
+   and that a contact's customer exists. Invalid → reject the save with
+   an error to the user; nothing is stored. (Inbound we *ignore* unknown
+   fields, §5; outbound we *reject* them — our own UI sending a field we
+   do not sync is a bug that should be loud, not silent.)
+3. **One transaction, locked record:** lock the record row, then decide
+   each changed field with the **same per-field rule as inbound (§7)**:
+   the save's DB time against the field's `*_updated_at`. Normally the
+   save is the newest edit and wins. If a field loses — a Salesforce edit
+   with a later `occurredAt` is already current — that field's portal
+   value is written to history as `stale_not_applied`, is **not** sent
+   to Salesforce, and the save response names it, so the user learns a
+   newer Salesforce value won instead of silently believing their edit
+   stuck (UI wording itself is out of scope).
+4. **Winning fields, atomically:** update current values + per-field
+   timestamps, append `applied` history rows, bump `version`, and
+   upsert the outbound work (step 5) — all in the same commit. If this
+   commit succeeds, the edit can no longer be lost by any crash.
+5. **Enqueue, coalesced:** if this record already has a `pending`
+   (not yet being sent) outbox row, merge into it — latest value per
+   field, this edit's ref appended, original `created_at` kept so ageing
+   (§11) measures the oldest undelivered change. If the record's row is
+   `in_flight`, never mutate what is being sent: create the next row,
+   ordered behind it by a per-record sequence. A record without a
+   `salesforce_id` yet is a **create**: its outbox row carries the full
+   field snapshot, and further portal edits merge into that create
+   rather than inventing an update for a record Salesforce does not have.
+6. **Respond immediately:** "saved" (plus any stale fields from step 3),
+   as soon as the commit lands. Delivery state is visible separately as
+   sync-pending until the worker confirms. During a Salesforce outage
+   this response does not change at all — the portal stays fully usable.
+
+### 6.2 The worker (worker process)
+
+Polls every 500 ms (trivial at 20 edits/sec, A1; no broker or wake-up
+machinery needed, §3) and for each claimable row:
+
+1. **Claim:** oldest due rows first (`next_attempt_at ≤ now`), one row
+   per record at a time in per-record sequence order, claimed with
+   `SELECT … FOR UPDATE SKIP LOCKED` and a 60-second lease, so even if
+   more worker replicas are ever run, a row is sent once. A row whose
+   lease expired (worker died mid-send) becomes claimable again.
+2. **Re-validate at send time:** re-read the record. Any field whose
+   current value in Postgres is no longer the value captured in
+   `fields_to_send` — because a newer Salesforce edit has since won it —
+   is dropped from the payload. Sending it would overwrite Salesforce's
+   newer value with our stale one. If every field is dropped, the row is
+   marked `sent` with outcome "nothing left to send"; no call is made
+   and no rate budget is spent.
+3. **Take a rate token (§6.3)** — before *every* attempt, retries
+   included — then call the Salesforce record API with only the fields
+   being sent (create: the snapshot; update: the changed fields, against
+   `salesforce_id`).
+4. **On success:** in one transaction, mark the row `sent` (kept, for
+   echo recognition, §4.4/§9); for a create, also write back the
+   Salesforce id Salesforce returned. If a newer pending row for the
+   record exists, it is simply next.
+5. **On failure:** classify and act per §6.4. The row's `attempts`,
+   `next_attempt_at`, and last error are updated on disk — a worker or
+   machine restart resumes from exactly this state.
+
+### 6.3 The rate cap: a token bucket at 80 requests/second
+
+The cap is 100 req/s **counting every call we make, retries included**.
+We run a token bucket refilling at **80 tokens/second** (burst 80), and
+every outbound Salesforce call — create, update, retry, and the §10b
+recovery queries — must take a token first. The 20 req/s of headroom is
+deliberate: a burst of 429-triggered retries or a recovery page can
+never push us over the contractual cap, and §10's drain arithmetic uses
+this same 80, not the flattering 100. (A demo may configure a lower cap
+so the wait is visible; the mechanism is identical.)
+
+### 6.4 Failures: what "keep the work" means concretely
+
+| Salesforce says | Class | Worker action | User-visible effect |
+|---|---|---|---|
+| `429` / "slow down" | Retryable, global | Honour `Retry-After` if given (else back off); pause *all* sending until then; row returns to `pending` with `next_attempt_at` set | Sync pauses, edits keep queueing; nothing is dropped for being told to slow down |
+| `5xx`, timeout, unreachable | Retryable | Exponential backoff 2s → 4s → … capped at 5 min, with jitter; **no attempt limit** — the work is kept until it lands (6h outage, §10) | Portal unaffected; backlog age grows and is watched (§11) |
+| `4xx` validation / bad reference | Permanent (A9) | Row `parked`, never auto-retried, error recorded; other records continue past it | Surfaced via §11's parked-work count for a human to fix and requeue |
+| Timeout on a **create** (did it land?) | Unknown | Do **not** blindly retry — a second create could duplicate the person in Salesforce. Park as unknown-outcome and let §10b recovery look for the record (by our correlation reference, if the API accepts one — an added assumption to confirm, extending A8) before any re-send | Record shows sync-pending until resolved |
+| Timeout on an **update** | Retryable | Retry as normal: updates set absolute field values, so sending the same update twice changes nothing the second time | — |
+
+Two ordering guarantees close the section: sends for **one record are
+strictly sequential** (a create always precedes its updates; a newer
+update never overtakes one still in flight), while different records are
+independent — one record's parked failure never blocks the 4,99,999
+others behind it.
 
 Sample portal edit (from brief):
 
@@ -476,6 +572,8 @@ messages and the 10-minute walkthrough. -->
 | 2026-11-28 | Wide `customers`/`contacts` tables with a `*_updated_at` column per field; Salesforce id is a unique column on the record row, not a separate mapping table (§4.1) | Generic EAV field table; separate id-mapping table | Field set is fixed by the brief, so wide tables keep portal reads simple and put ordering state inside the row we lock; a 1-to-1 id needs no mapping table |
 | 2026-11-28 | History is append-only with an explicit `stale_not_applied` outcome; sent outbox rows are retained as the echo log (§4.2, §4.4) | Overwrite history outcome when superseded; separate echo table | Immutability makes "history stays on record" auditable, and the retained sent rows are exactly what §9 needs — one store, two uses |
 | 2026-11-28 | Webhook handler verifies the signature before storing anything, claims the `eventId` inside the apply transaction, and never writes to the outbox (§5) | Store-then-verify; ack-then-apply async; inbound also enqueues outbound "just in case" | A forged event must not burn a real `eventId`; commit-then-ack is the only crash-safe order; inbound writing outbound is precisely the loop §9 exists to stop |
+| 2026-11-28 | Self-imposed cap of 80 req/s via a token bucket that every attempt (retries and recovery included) must draw from; worker re-validates field values at send time and drops fields Salesforce has since won (§6.2–§6.3) | Run at the full 100 req/s; send the payload exactly as captured at save time | The contractual cap counts retries, so headroom is safety, not waste; a captured payload can be stale by send time and would overwrite Salesforce's newer edit |
+| 2026-11-28 | Unsent portal edits to one record coalesce into a single pending outbox row; an ambiguous create-timeout is parked for recovery instead of retried (§6.1, §6.4) | One API call per portal save; retry creates like updates | Coalescing cuts the outage backlog (§10) and matches "Salesforce needs the latest value, not every keystroke"; create retries are the one non-idempotent case, so they take the safe path |
 
 ## Appendix B — Open questions for the client / Salesforce admin
 
