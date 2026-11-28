@@ -24,7 +24,7 @@ decisions (ordering, idempotency, outage durability) come before code.
 - [x] **Step 8 — Loop prevention** (§9). Trace our own echo end to end.
 - [x] **Step 9 — 6-hour outage + arithmetic** (§10). Show the division;
       state what is on disk and the drain plan in both directions.
-- [ ] **Step 10 — Three watched numbers** (§11) + scope cuts (§12).
+- [x] **Step 10 — Three watched numbers** (§11) + scope cuts (§12).
 - [ ] **Step 11 (optional) — Code demo.** TypeScript/Node 20, fake
       Salesforce, one command runs the four checks: duplicate, older-after-
       newer, no loop, restart with fake SF down. Cap enforced in code.

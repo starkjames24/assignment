@@ -836,21 +836,66 @@ Restarting any process in the window is a non-event by construction:
 webhook work was either committed (and acked) or rolled back (and will
 be redelivered or recovered); outbound work is `pending` rows whose
 leases expire; the recovery checkpoint sits at the last committed page.
-The demo in §11/Step 11 (if built) exercises exactly this: kill the
+The optional demo (Step 11, if built) exercises exactly this: kill the
 worker with a fake Salesforce down, restart it, and the same pending
 call is still there to be sent when the fake returns.
 
 ## 11. Three numbers I would watch, and the value at which I would call someone
 
-_To be filled (Step 10): exactly three, each with a threshold and who/what
-action. Candidates: oldest pending outbound age, end-to-end sync lag,
-failed/rejected call rate — justify or replace._
+Exactly three — each computed from rows this design already stores (no
+new instrumentation store), each with the value at which a human gets
+called, and each mapped to the failure it exists to catch. During a
+*known* Salesforce outage the first two are expected to degrade and are
+tracked without paging; the thresholds below apply while Salesforce is
+reachable, and again from the moment it returns.
+
+| # | Number I watch | How it is computed | Call someone when… | First action of the person called |
+|---|---|---|---|---|
+| 1 | **Oldest undelivered portal edit (seconds)** | `now − min(created_at)` over outbox rows in `pending`/`in_flight` (§4.4) | It exceeds **15 minutes** while other Salesforce calls are succeeding — or it is still not shrinking **30 minutes after** Salesforce returns from an outage (the §10 drain predicts steady shrinkage) | Check worker health and leases, then the recent error classes (§6.4): a stall here is either a dead worker, a stuck `in_flight` lease, or Salesforce rejecting in a way backoff is hiding |
+| 2 | **End-to-end sync lag, p95 over 5 minutes, both directions** | Inbound: `received_at − occurredAt` (§4.2). Outbound: `sent_at − portal commit time` (§4.4). Watched as the worse of the two. | p95 crosses **30 seconds for 10 consecutive minutes** while both systems are up — that is the brief's own promise being broken, not an arbitrary line | Look at which direction breached: inbound points at webhook delivery or our commit path; outbound points at the token bucket being saturated, and A1's assumed edit rate being re-examined before it becomes §10's ×5 scenario |
+| 3 | **Parked outbound rows awaiting a human (count)** | Outbox rows in `parked` status (§6.4 permanent rejections + ambiguous creates), and how long the oldest has waited | **Any** parked row is older than **1 hour**, or **5 or more** park within 15 minutes | A parked row means a real person's record is diverging *right now* and no retry will fix it: the record, its Salesforce error, and its history go to the client-side Salesforce admin to resolve the validation/data cause; then the row is manually requeued |
+
+Deliberately not a fourth number: raw API call rate. We stay under the
+cap by construction (the token bucket meters us, §6.3), and failures of
+that discipline show up faster and more actionably in numbers 1 and 2.
 
 ## 12. What I am leaving out of this weekend's work
 
-Per brief, out of scope: deletes, Salesforce login screens, a visual user
-interface, a second region, and a load test against real Salesforce.
-_List anything else consciously deferred, and why it is safe to defer._
+Named by the brief, and honoured: **deletes** (a delete-shaped event is
+logged and ignored, A12 — tombstones would need every rule in §7–§9
+re-derived), **Salesforce login screens** (we assume an integration
+identity exists; §9 needs its name confirmed, not its login flow built),
+**a visual user interface** (the portal save is treated as an internal
+API with explicit stale-field responses, §6.1 — wording and screens are
+a product task), **a second region**, and **a load test against real
+Salesforce** (the fake in Step 11 stands in; the arithmetic in §10 is
+the load argument).
+
+Deferred by my choice, with the risk stated:
+
+- **An always-on reconciliation sweep** (not just the post-outage one in
+  §10.3). Rare timing races in §7.4 can in principle leave the two
+  current values disagreeing until the next edit touches that field; a
+  periodic changed-since sweep is the tidy-up. It reuses §10.3 wholesale,
+  so deferring it costs a scheduling decision, not a redesign.
+- **Matching people born independently on both sides before they were
+  ever linked** (the same human created in Salesforce and in the portal
+  with no shared id). §4 links records through creation flows; a
+  fuzzy person-matching rule is a client business decision, not an
+  engineering default, and guessing it could merge two real people —
+  the one error worse than a duplicate.
+- **Operations tooling**: no dashboard, paging integration, or requeue
+  button — §11 defines the numbers and thresholds as queries over
+  Postgres; wiring them to a pager is deployment work. Parked rows are
+  requeued by a documented manual SQL update until a tool exists.
+- **Storage lifecycle jobs**: monthly partitioning of `field_history`
+  and archiving of `processed_events`/sent outbox rows (§4.7) are
+  designed-for but not built; growth rates there show they are a
+  months-away problem, and history itself is never deleted.
+- **Running multiple worker replicas for high availability.** The design
+  tolerates them (`SKIP LOCKED` + leases, §6.2) but this weekend runs
+  one worker: at 20 edits/sec a single worker is not the bottleneck, and
+  the restart-safety it must have is already proven by the disk state.
 
 ---
 
@@ -873,8 +918,35 @@ messages and the 10-minute walkthrough. -->
 | 2026-11-28 | Duplicate (by `eventId`) writes nothing; stale-but-genuine events write `stale_not_applied` history (§8) | Treat duplicates and stale events as one case; drop stale events silently | A duplicate applied "again" fabricates a second edit in history, while a dropped stale edit is precisely the lost change the brief forbids |
 | 2026-11-28 | Loop defence is two-layered: structurally, inbound never writes outbox; on top, echoes are recognised per field (matching recent sent value + integration `changedBy` within 15 min) and given no history/timestamp update (§9) | Ask Salesforce to add a marker field for our updates; rely on echo detection alone | Salesforce "stays as it is", so a custom marker cannot be assumed; detection alone would leave loop safety resting on a heuristic, when a structural rule can *guarantee* termination |
 | 2026-11-28 | On Salesforce's return, recovery (§10.3) runs *before* the outbound drain is released; quoted catch-up is 90 min gross, ~120 min while peak traffic continues (§10.2) | Drain the backlog immediately on reconnection; quote only backlog ÷ rate | Sending before we have re-learned Salesforce's outage-window edits would let §6 re-validation pass values that were superseded while we were blind; and a drain figure that ignores continuing arrivals would not survive the walkthrough's arithmetic questions |
+| 2026-11-28 | Three watched numbers only: oldest undelivered edit (call at 15 min), p95 end-to-end lag (call at 30 s sustained), parked-row age/count (call at 1 parked row over 1 hour) (§11) | Add raw API-rate and error-rate dashboards as co-equal alerts | The cap is enforced by construction, so rate graphs inform but should not page; every failure that matters surfaces in one of the three numbers, each tied to a specific first action |
 
 ## Appendix B — Open questions for the client / Salesforce admin
 
-_Mirror of Section 1 questions that remain genuinely open (not closed by an
-assumption), to bring to the review call._
+To ask before the design is locked, in the order I would ask them. Each
+is stated with the section that depends on the answer.
+
+1. **(A1, §10) What are the real peak and quiet-hour edit rates, per
+   direction?** My 20/s assumption sizes the outage drain (90 min); the
+   client owns this number and the ×5 sensitivity if it is wrong.
+2. **(A3, §10.3) Can we query "records changed since T", and is there a
+   queryable event/audit feed for a window?** The first makes recovery
+   possible; the second decides whether outage-window *history* — not
+   just current values — can be restored at all.
+3. **(A6, §7) Is `occurredAt` Salesforce's commit time with a per-record
+   ordering guarantee (or a per-record sequence/version we can have)?**
+   This decides whether same-instant ties and all cross-system ordering
+   rest on timestamps alone.
+4. **(A7 + §9) How are webhooks signed, and what identity do our own API
+   calls authenticate as (`changedBy` on the resulting webhooks)?**
+   The first secures §5; the second is the strongest echo signal in §9.
+5. **(§6.4) Which Salesforce error codes are permanent, and does the
+   record API accept a client-supplied correlation/external id on
+   create?** The first drives the retry/park split; the second decides
+   whether an ambiguous create-timeout can be resolved automatically.
+6. **(§5) What does Salesforce do with a `503` from our webhook
+   endpoint — is redelivery guaranteed, and for how long?** §5 and the
+   create-echo delay in §9 both lean on redelivery; §10.3 is the
+   backstop if the answer is "not guaranteed".
+7. **(§12) Is there a business rule for recognising "the same person"
+   created independently in both systems before any link existed?**
+   Without one, this design deliberately does not guess (§12).
