@@ -281,10 +281,108 @@ Fields in scope (no others):
 
 ## 5. The inbound path: from webhook to our database
 
-_To be filled (Step 5): accept → check/authenticate → de-duplicate →
-per-field ordering check → apply + write history in one transaction →
-acknowledge. State what happens on each failure, and whether the ack is
-sent before or after the DB commit, and why._
+One sentence: **verify first, claim the `eventId`, decide per field, then
+commit everything or nothing — and only then say `200`.** The endpoint
+never calls Salesforce and never writes to the outbox; inbound work ends
+at Postgres, which also makes the change visible to portal users the
+moment it commits (well inside the 30-second promise).
+
+### 5.1 Steps
+
+1. **Receive** `POST /webhooks/salesforce` on the API process (§2.4).
+   No business logic runs before step 2 — an unauthenticated request must
+   not be able to write anything, not even a dedup row.
+2. **Check it is really Salesforce** (A7): verify the shared-secret
+   signature over the raw body. Failure → `401`, nothing stored. (Not
+   storing matters: a forged event must not be able to "burn" a real
+   `eventId` and block the genuine delivery.) A *replay* of a genuine
+   event needs no extra defence — steps 4 and 6 make it harmless.
+3. **Validate the shape:** required fields present (`eventId`, `recordId`,
+   `objectType` ∈ {Customer, Contact}, parseable UTC `occurredAt`,
+   `changedBy`), `changedFields` a non-empty object whose keys are within
+   the field list (§4) and whose values are of the expected type.
+   Malformed → `400`, nothing stored. An *unknown field name* is the one
+   exception: it is ignored and logged, never applied — rejecting it would
+   wedge Salesforce into redelivering an event we will never accept, and
+   applying it would break the fixed field scope.
+4. **Open one Postgres transaction and claim the event:** insert the
+   `processed_events` row (§4.3). Primary-key conflict on `event_id`
+   means this delivery is a **duplicate** → stop, change nothing, still
+   answer `200` (§8). Because the claim lives in the same transaction as
+   the apply, two copies arriving at the same instant cannot both apply:
+   one of the two inserts waits, then conflicts.
+5. **Resolve the record:** look up `salesforce_id`. Found → lock that row
+   `SELECT … FOR UPDATE`, which serialises every decision about this
+   record (another webhook, or a simultaneous portal save, waits its
+   turn instead of racing us). Not found → this is the first we hear of
+   a Salesforce-born record: create the row with a new internal id, set
+   the fields the event carries, and mark every *absent* field's
+   `*_updated_at` as the epoch (1970) so any later information about
+   them wins (§7). Absent fields stay null until a fuller event or the
+   §10b recovery fills them — a changed-fields-only payload (A2) cannot
+   invent values it did not carry.
+6. **Decide per field, independently** (full rule §7–§8): for each field
+   in `changedFields`, compare the event's `occurredAt` against that
+   field's `*_updated_at` —
+   * newer → update the value and that field's timestamp; write history
+     with outcome `applied`;
+   * older → current value untouched; write history with outcome
+     `stale_not_applied` (recorded, not dropped);
+   * equal → same value is a no-op; a *different* value at the identical
+     instant keeps the existing current value and is history-recorded as
+     `stale_not_applied`, pending the A6 sequence number that would break
+     the tie properly.
+   
+   One event may therefore apply one field and stale another — that is
+   intended, and is exactly how the phone/city example survives (§7).
+   For a contact's customer link, the Salesforce customer id is first
+   translated to our internal `customer_id` and then treated as a field
+   like any other; if that customer is unknown to us, roll the whole
+   transaction back and answer `503` (step 8) so the event is redelivered
+   after the customer lands, with §10b as backstop (A11).
+7. **Write it all, atomically:** current-value updates + per-field
+   timestamps + `field_history` rows + the `processed_events` row commit
+   together. There is no state in which the value changed but the history
+   or the dedup claim did not.
+8. **Acknowledge after commit:** `200`. If Postgres cannot commit
+   (crash, transient failure) → `503`, *no* acknowledgement, and the
+   transaction's rollback means Salesforce's redelivery starts from a
+   clean slate. If the commit succeeds but the `200` is lost on the
+   wire, Salesforce may redeliver — step 4 catches it. Every order of
+   crashing was considered: **commit-then-ack is the only order in which
+   no genuine edit is silently lost.**
+
+### 5.2 Failure summary
+
+| Failure | Response | Stored? | Why this is safe |
+|---|---|---|---|
+| Bad signature | `401` | Nothing | Forgery cannot burn an `eventId` or a value |
+| Malformed / wrong types | `400` | Nothing | Event can never be applied, so claiming it would lie |
+| Duplicate `eventId` | `200` | Nothing new | Work already done and recorded (§8) |
+| Older event (stale fields) | `200` | History rows (`stale_not_applied`) | Current value protected; history kept per brief |
+| Contact before its customer | `503` | Nothing (rolled back) | Redelivery + §10b recovery land it after the parent |
+| Postgres down / commit fails | `503` | Nothing | No ack was sent, so redelivery re-runs cleanly |
+| Crash after commit, before `200` | (none sent) | Everything | Redelivery hits the duplicate guard |
+
+### 5.3 Changed-fields vs full-record (the A2 other case)
+
+The rule above already handles both payloads, because it never reads
+meaning into an *absent* field: an absent field is untouched, never
+nulled. If Salesforce in fact sends the full record, every field simply
+arrives as a candidate and is value- and timestamp-compared in step 6 —
+fields carrying the value we already have become no-ops. The only place
+the two cases differ is a brand-new record (step 5): changed-only
+payloads leave the uncarried fields null-at-epoch until completed.
+
+### 5.4 Worked trace (brief's samples)
+
+`evt_1001` arrives: signature ok → transaction opens → `evt_1001` claimed
+→ contact `0031A…` locked → `occurredAt` (11:30:04) is newer than
+`phone_updated_at` → phone becomes +919876543210, history row
+"(old) → +919876543210, sales.user@client.example, applied" → commit →
+`200`. Portal users now read the new phone from Postgres; the previously
+synced `city` was never in this payload and is not touched. No outbox
+row was written, so nothing travels back to Salesforce.
 
 Sample webhook (from brief):
 
@@ -377,6 +475,7 @@ messages and the 10-minute walkthrough. -->
 | 2026-11-28 | Webhook returns `200` only after the apply transaction commits; duplicates/stale events also `200`, uncommitted work `503` (§2.5) | Ack first, apply async | Ack-before-commit loses the edit if we crash in between, and Salesforce will not redeliver an acked event |
 | 2026-11-28 | Wide `customers`/`contacts` tables with a `*_updated_at` column per field; Salesforce id is a unique column on the record row, not a separate mapping table (§4.1) | Generic EAV field table; separate id-mapping table | Field set is fixed by the brief, so wide tables keep portal reads simple and put ordering state inside the row we lock; a 1-to-1 id needs no mapping table |
 | 2026-11-28 | History is append-only with an explicit `stale_not_applied` outcome; sent outbox rows are retained as the echo log (§4.2, §4.4) | Overwrite history outcome when superseded; separate echo table | Immutability makes "history stays on record" auditable, and the retained sent rows are exactly what §9 needs — one store, two uses |
+| 2026-11-28 | Webhook handler verifies the signature before storing anything, claims the `eventId` inside the apply transaction, and never writes to the outbox (§5) | Store-then-verify; ack-then-apply async; inbound also enqueues outbound "just in case" | A forged event must not burn a real `eventId`; commit-then-ack is the only crash-safe order; inbound writing outbound is precisely the loop §9 exists to stop |
 
 ## Appendix B — Open questions for the client / Salesforce admin
 

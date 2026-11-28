@@ -16,7 +16,7 @@ decisions (ordering, idempotency, outage durability) come before code.
       in build order, component only where a subproblem needs it.
 - [x] **Step 4 — Data model** (§4). Current values, field history,
       processed events, outbox, per-field timestamps, id mapping.
-- [ ] **Step 5 — Inbound path** (§5). Webhook → DB, ack timing, validation.
+- [x] **Step 5 — Inbound path** (§5). Webhook → DB, ack timing, validation.
 - [ ] **Step 6 — Outbound path** (§6). Portal edit → outbox → worker →
       Salesforce API under a self-imposed rate under 100 req/s.
 - [ ] **Step 7 — Conflict, duplicate, out-of-order rules** (§7–§8).
