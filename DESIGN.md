@@ -636,9 +636,77 @@ because its `occurredAt` can no longer beat the field's timestamp.
 
 ## 9. The rule that stops a loop
 
-_To be filled (Step 8): our update to Salesforce will generate a webhook
-back to us — show step by step why that webhook does not generate another
-outbound call, forever. State what state we keep to recognise our own echo._
+A loop needs an inbound change to *cause* an outbound call. This design
+breaks that chain twice: once structurally (so a loop is impossible),
+and once by recognising our own echo (so the echo cannot even disturb
+history or timestamps on its way through).
+
+### 9.1 First line — the structural rule (this alone stops every loop)
+
+**Only a portal user's save ever writes an outbox row. The inbound
+webhook path never writes one, for any event, without exception** (§5).
+A change that came *from* Salesforce therefore has nowhere to bounce
+back to: applying it updates Postgres and ends. Even if every other rule
+in this section failed, the worst outcome is a polluted history row —
+never a second Salesforce call, so the chain terminates after one hop,
+always. This is the guarantee; everything below is hygiene.
+
+### 9.2 Second line — recognising the echo
+
+When the worker's update lands in Salesforce, Salesforce fires a webhook
+for it — the **echo**. Left unrecognised it would do two quiet harms:
+write a second history row crediting our sync (or an integration user)
+with an edit a finance user actually made, and stamp the field with
+Salesforce's later `occurredAt`, which could then beat a genuine portal
+edit made seconds after the send (§7.4). So before §7's comparison runs,
+each incoming field is checked for echo-hood, **per field, not per
+event** (a webhook may bundle our echoed `city` with a genuine new
+`phone` change — the phone must still apply normally):
+
+A field counts as echo when **all** hold:
+
+1. an outbox row for this record is `in_flight` or was marked `sent`
+   within the last **15 minutes** (the retained sent rows of §4.4),
+   *and*
+2. that row's `fields_to_send` contains this field with **exactly the
+   value** the webhook carries, *and*
+3. the webhook's `changedBy` is the integration identity our own API
+   calls authenticate as — the strongest signal, and an item to confirm
+   with the Salesforce admin (extends A7/A10). If that identity cannot
+   be confirmed, rules 1–2 alone decide, within the same short window.
+
+An echo field is then: claimed in `processed_events` with outcome
+`echo` (so a redelivery of the echo is itself caught as a duplicate),
+given **no** `field_history` row (the portal edit's own row already
+tells the story, with the true actor), given **no** timestamp change,
+and of course given no outbox row. The 15-minute window bounds the
+false-positive risk: a sales user who genuinely re-sets a field to the
+identical value *after* the window is treated as a normal edit; within
+the window the cost of a rare misclassification is small — the value is
+already current, so neither the current value nor (§9.1) any outbound
+call can be affected.
+
+### 9.3 Traced end to end
+
+1. Finance saves `city = Varanasi` (T1) → history credits
+   `finance.user@client.example`; outbox row R created (§6).
+2. Worker sends R; Salesforce commits (T2) and emits webhook `evt_77`:
+   `city = Varanasi`, `changedBy = <integration user>`, `occurredAt` T2.
+3. `evt_77` arrives — possibly before the worker has even marked R sent,
+   which is why `in_flight` rows count in rule 1. Field `city` matches
+   R exactly → classified echo: recorded as `echo`, no history, no
+   timestamp move, no outbox. `200`.
+4. Nothing further happens. Total Salesforce calls for this edit: **one,
+   forever** — and the audit trail shows exactly one city edit, by the
+   human who made it.
+
+Two adjacent races are handled by the same machinery: if the API call
+times out *after* Salesforce applied it (§6.4), our retry re-sends the
+same absolute values and its echo is suppressed identically; and a
+create's echo arriving while the create is still `in_flight` is answered
+`503` at the unknown-record check (§5 step 5) so it redelivers *after*
+the worker writes back the Salesforce id, instead of minting a second
+internal copy of the same person.
 
 ## 10. The 6-hour Salesforce outage: what is on disk, how I drain it, and the minutes of arithmetic
 
@@ -686,6 +754,7 @@ messages and the 10-minute walkthrough. -->
 | 2026-11-28 | Unsent portal edits to one record coalesce into a single pending outbox row; an ambiguous create-timeout is parked for recovery instead of retried (§6.1, §6.4) | One API call per portal save; retry creates like updates | Coalescing cuts the outage backlog (§10) and matches "Salesforce needs the latest value, not every keystroke"; create retries are the one non-idempotent case, so they take the safe path |
 | 2026-11-28 | Conflict rule is field-level last-writer-wins: webhook `occurredAt` / portal `clock_timestamp()` (taken after the row lock) vs the per-field `*_updated_at`; equal timestamps keep the incumbent (§7) | Record-level LWW; wall-clock arrival order; client-supplied portal time | Record-level LWW fails the brief's phone/city example; arrival order is exactly what out-of-order delivery corrupts; `clock_timestamp()` preserves lock order whereas Postgres `now()` is transaction-start time |
 | 2026-11-28 | Duplicate (by `eventId`) writes nothing; stale-but-genuine events write `stale_not_applied` history (§8) | Treat duplicates and stale events as one case; drop stale events silently | A duplicate applied "again" fabricates a second edit in history, while a dropped stale edit is precisely the lost change the brief forbids |
+| 2026-11-28 | Loop defence is two-layered: structurally, inbound never writes outbox; on top, echoes are recognised per field (matching recent sent value + integration `changedBy` within 15 min) and given no history/timestamp update (§9) | Ask Salesforce to add a marker field for our updates; rely on echo detection alone | Salesforce "stays as it is", so a custom marker cannot be assumed; detection alone would leave loop safety resting on a heuristic, when a structural rule can *guarantee* termination |
 
 ## Appendix B — Open questions for the client / Salesforce admin
 
